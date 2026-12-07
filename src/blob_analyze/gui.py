@@ -146,7 +146,7 @@ class Window(QMainWindow):
         self.selection=QLabel("開始フレームでマーカーをクリック。未指定なら全候補。")
         self.selection.setWordWrap(True)
         right.addWidget(self.selection)
-        for title,fn in [("設定JSONを保存",self.save_config),("設定JSONを読み込む",self.load_config),("手動ID割当JSONを読み込む",self.load_overrides),("解析開始",self.run_analysis),("中断",self.cancel)]:
+        for title,fn in [("設定JSONを保存",self.save_config),("設定JSONを読み込む",self.load_config),("手動ID割当JSONを読み込む",self.load_overrides),("解析開始",self.run_analysis),("中断",self.cancel),("結果グラフ",self.open_plot)]:
             b=QPushButton(title)
             b.clicked.connect(fn)
             right.addWidget(b)
@@ -290,6 +290,12 @@ class Window(QMainWindow):
         self.worker.failed.connect(self.status.setText)
         self.progress.setValue(0)
         self.worker.start()
+    def open_plot(self):
+        from .plot import show_plot
+        path,_=QFileDialog.getOpenFileName(self,"計測CSV","","CSV (*.csv)")
+        if path:
+            try:show_plot(path,self)
+            except Exception as e:self.status.setText(str(e))
     def cancel(self):
         if self.worker:self.worker.requestInterruption()
     def closeEvent(self,event):
