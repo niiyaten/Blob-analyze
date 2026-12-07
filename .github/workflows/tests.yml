@@ -1,0 +1,26 @@
+name: Synthetic video tests
+on: [push, workflow_dispatch]
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -e ".[gui,test]"
+      - run: python -m pytest -q
+      - run: blob-analyze demo demo.avi
+      - run: blob-analyze analyze demo.avi result.csv --annotated annotated.avi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-results-${{ matrix.os }}
+          path: |
+            demo.avi
+            result.csv
+            annotated.avi
