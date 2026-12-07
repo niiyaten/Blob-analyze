@@ -251,6 +251,11 @@ def write_csv(path, rows, ids):
 
 def analyze(video, output, cfg=None, start=0, end=None, seeds=None, annotated=None, progress=None, cancelled=None, overrides=None):
     cfg=cfg or Settings()
+    paths=[Path(video).resolve(),Path(output).resolve()]
+    if annotated:
+        paths.append(Path(annotated).resolve())
+    if len(paths)!=len(set(paths)):
+        raise ValueError("Input video, CSV and annotated video must use different paths")
     if start<0 or (end is not None and end<start):
         raise ValueError("Invalid frame range")
     cap=cv2.VideoCapture(str(video))
