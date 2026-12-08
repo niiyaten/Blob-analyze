@@ -252,9 +252,34 @@ def write_csv(path, rows, ids):
         for frame,values in rows:
             out.writerow([frame]+["" if isinstance(v,float) and math.isnan(v) else v for i in ids for v in values[i]])
 
-def render_tracking(image, results, assigned_blobs):
+RANGE_COLORS={"min_radius":(0,220,255),"max_radius":(220,0,220),"max_move":(255,145,0)}
+
+def draw_tracking_ranges(canvas, points, cfg):
+    """Draw size references and the next-frame distance gate in source pixels.
+
+    The radius limits apply to area-equivalent radius, not actual contour shape.
+    The move gate is centered on the binary centroid used for association.
+    """
+    for point in points:
+        p=tuple(map(lambda v:int(round(v)),point))
+        for key,pattern in (("max_radius",(20,32)),("max_move",(5,16)),("min_radius",(360,360))):
+            radius=float(getattr(cfg,key))
+            color=RANGE_COLORS[key]
+            length,step=pattern
+            # Fixed-point coordinates preserve subpixel radius on the original grid.
+            shift=4
+            unit=1<<shift
+            center=tuple(int(round(v*unit)) for v in point)
+            axes=(max(1,int(round(radius*unit))),)*2
+            for angle in range(0,360,step):
+                cv2.ellipse(canvas,center,axes,0,angle,min(360,angle+length),color,1,cv2.LINE_AA,shift)
+    return canvas
+
+def render_tracking(image, results, assigned_blobs, ranges=None):
     """Show real assignments only; never draw a predicted or lost position."""
     canvas=image.copy()
+    if ranges is not None:
+        draw_tracking_ranges(canvas,(b.point for b in assigned_blobs.values()),ranges)
     colors={"tracked":(0,220,0),"reacquired":(255,220,0),
             "partial":(0,165,255),"fit_failed":(0,165,255)}
     h,w=canvas.shape[:2]
