@@ -109,3 +109,23 @@ def test_tracking_preview_actual_assignments(tmp_path):
     analyze(video,tmp_path/"result.csv",Settings(max_move=20),preview=preview)
     assert len(states)==120
     assert {"tracked","partial","lost","reacquired"} <= set(states)
+
+def test_tracking_range_guides():
+    from blob_analyze.core import draw_tracking_ranges, render_tracking
+    cfg=Settings(min_radius=5,max_radius=20,max_move=35)
+    img=image((80,60,10))
+    blobs,_=detect(img,cfg)
+    tracker=Tracker(cfg)
+    result=tracker.start(blobs)
+    plain=render_tracking(img,result,tracker.last_blobs)
+    guided=render_tracking(img,result,tracker.last_blobs,cfg)
+    assert not np.array_equal(plain,guided)
+    assert np.array_equal(img,image((80,60,10)))
+    # Radius references are drawn in the original image pixel coordinates.
+    canvas=np.zeros_like(img)
+    draw_tracking_ranges(canvas,[(80,60)],cfg)
+    for radius in (5,20,35):
+        yy,xx=np.indices(canvas.shape[:2])
+        ring=np.abs(np.hypot(xx-80,yy-60)-radius)<1.5
+        assert np.count_nonzero(canvas[ring])>0
+    assert not canvas[0,0].any()
