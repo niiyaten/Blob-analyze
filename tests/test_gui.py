@@ -81,3 +81,20 @@ def test_disabled_live_preview(tmp_path):
     app.processEvents()
     assert worker.take_preview() is None
     assert (tmp_path/"out.csv").exists()
+
+def test_selected_range_preview():
+    app=QApplication.instance() or QApplication([])
+    window=Window()
+    window.frame=np.zeros((180,240,3),np.uint8)
+    cv2.circle(window.frame,(100,80),10,(255,255,255),-1)
+    window.preview()
+    window.select_seed(100,80)
+    assert window.seeds==[[100.,80.]]
+    guided=window.view.source.toImage()
+    window.show_ranges.setChecked(False)
+    assert window.view.source.toImage()!=guided
+    window.show_ranges.setChecked(True)
+    window.widgets["max_move"].setValue(45)
+    assert "45.00 px" in window.range_legend.text()
+    assert window.view.source.toImage()!=guided
+    window.close()
