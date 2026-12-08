@@ -32,3 +32,52 @@ def test_plot_smoke():
     app.processEvents()
     assert not plot.grab().isNull()
     plot.close()
+
+def test_live_tracking_preview(tmp_path):
+    from blob_analyze import Settings, demo
+    from blob_analyze.gui import Worker
+    from blob_analyze.core import analyze
+    import csv
+    app=QApplication.instance() or QApplication([])
+    video=tmp_path/"demo.avi"
+    demo(video)
+    plain=tmp_path/"plain.csv"
+    live=tmp_path/"live.csv"
+    cfg=Settings(max_move=20)
+    analyze(video,plain,cfg)
+    worker=Worker(video,live,cfg,0,119,None,None,{},True)
+    errors=[]
+    worker.failed.connect(errors.append)
+    worker.start()
+    assert worker.wait(30000)
+    app.processEvents()
+    assert not errors
+    assert live.read_bytes()==plain.read_bytes()
+    window=Window()
+    window.worker=worker
+    window.n=120
+    window.fps=30
+    window.slider.setRange(0,119)
+    window.set_analysis_busy(True)
+    assert not window.slider.isEnabled()
+    window.refresh_analysis_preview()
+    assert window.slider.value()==119
+    assert "ID 2: 追跡中" in window.tracking_info.text()
+    assert window.view.pixmap() is not None
+    assert worker.take_preview() is None
+    window.finish_analysis()
+    assert window.slider.isEnabled()
+    window.close()
+
+def test_disabled_live_preview(tmp_path):
+    from blob_analyze import Settings, demo
+    from blob_analyze.gui import Worker
+    app=QApplication.instance() or QApplication([])
+    video=tmp_path/"demo.avi"
+    demo(video)
+    worker=Worker(video,tmp_path/"out.csv",Settings(),0,119,None,None,{},False)
+    worker.start()
+    assert worker.wait(30000)
+    app.processEvents()
+    assert worker.take_preview() is None
+    assert (tmp_path/"out.csv").exists()
