@@ -87,3 +87,25 @@ def test_disabled_reid():
     tracker.start(blobs)
     assert tracker.step([])[1][3]=="lost"
     assert tracker.step(blobs)[1][3]=="lost"
+
+def test_tracking_preview_actual_assignments(tmp_path):
+    from blob_analyze.core import render_tracking
+    video=tmp_path/"demo.avi"
+    demo(video)
+    states=[]
+    def preview(frame,img,mask,results,assigned):
+        rendered=render_tracking(img,results,assigned)
+        assert rendered.shape==img.shape
+        assert not np.shares_memory(rendered,img)
+        state=results[2][3]
+        states.append(state)
+        if state=="lost":
+            assert 2 not in assigned
+        elif state=="partial":
+            assert 2 in assigned
+            assert math.isnan(results[2][0])
+        elif state=="reacquired":
+            assert 2 in assigned
+    analyze(video,tmp_path/"result.csv",Settings(max_move=20),preview=preview)
+    assert len(states)==120
+    assert {"tracked","partial","lost","reacquired"} <= set(states)
