@@ -11,7 +11,7 @@ from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton,
     QVBoxLayout, QHBoxLayout, QFormLayout, QFileDialog, QSpinBox, QDoubleSpinBox,
     QCheckBox, QComboBox, QSlider, QProgressBar, QMessageBox, QScrollArea, QLineEdit)
-from .core import Settings, METHODS, detect, analyze, render_tracking
+from .core import Settings, METHODS, detect, analyze, render_tracking, draw_tracking_ranges
 
 class ImageView(QLabel):
     clicked=Signal(float,float)
@@ -38,11 +38,12 @@ class Worker(QThread):
     progress=Signal(int,int)
     done=Signal(int)
     failed=Signal(str)
-    def __init__(self,video,output,cfg,start,end,seeds,annotated,overrides,live=True):
+    def __init__(self,video,output,cfg,start,end,seeds,annotated,overrides,live=True,show_ranges=True):
         super().__init__()
         self.args=(video,output,cfg,start,end,seeds,annotated)
         self.overrides=overrides
         self.live=live
+        self.show_ranges=show_ranges
         self._lock=Lock()
         self._pending=None
         self._last=None
@@ -54,7 +55,7 @@ class Worker(QThread):
     def _publish(self,frame,image,mask,results,assigned):
         # Copy only displayed frames. A one-slot mailbox prevents queued images
         # from accumulating if the GUI is slower than analysis.
-        rendered=render_tracking(image,results,assigned)
+        rendered=render_tracking(image,results,assigned,self.args[2] if self.show_ranges else None)
         states={mid:values[3] for mid,values in results.items()}
         with self._lock:
             self._pending=(frame,rendered,mask.copy(),states)
@@ -189,6 +190,14 @@ class Window(QMainWindow):
         self.compare=QCheckBox("各中心方式を重ねて表示")
         self.compare.toggled.connect(self.preview)
         right.addWidget(self.compare)
+        self.show_ranges=QCheckBox("選択マーカーの半径・移動許容範囲を表示")
+        self.show_ranges.setChecked(True)
+        self.show_ranges.toggled.connect(self.preview)
+        right.addWidget(self.show_ranges)
+        self.range_legend=QLabel()
+        self.range_legend.setWordWrap(True)
+        right.addWidget(self.range_legend)
+        self.update_range_legend()
         self.roi=QLineEdit()
         self.roi.setPlaceholderText("x,y,width,height（空欄は全画面）")
         self.roi.editingFinished.connect(self.preview)
@@ -216,7 +225,17 @@ class Window(QMainWindow):
         self.status.setWordWrap(True)
         right.addWidget(self.status)
         right.addStretch()
-        self.analysis_controls.extend([self.slider,self.method,self.compare,self.roi,self.start,self.end,self.annotated,self.live,*self.widgets.values()])
+        self.analysis_controls.extend([self.slider,self.method,self.compare,self.roi,self.start,self.end,self.annotated,self.live,self.show_ranges,*self.widgets.values()])
+
+    def update_range_legend(self):
+        if not hasattr(self,"range_legend"):
+            return
+        w=self.widgets
+        self.range_legend.setText("<span style='color:#c69c00'>実線：最小半径 %.2f px</span><br>"
+                                  "<span style='color:#c03ac0'>破線：最大半径 %.2f px</span><br>"
+                                  "<span style='color:#328ce8'>点線：次フレーム最大移動 %.2f px</span>"
+                                  % (w['min_radius'].value(),w['max_radius'].value(),w['max_move'].value()))
+        self.range_legend.setVisible(self.show_ranges.isChecked())
 
     def set_analysis_busy(self,busy):
         self.busy=busy
@@ -341,6 +360,7 @@ class Window(QMainWindow):
             self.preview()
         except Exception as e:self.status.setText(str(e))
     def preview(self,*args):
+        self.update_range_legend()
         if self.frame is None or self.busy:return
         try:
             cfg=self.settings()
@@ -355,8 +375,17 @@ class Window(QMainWindow):
                         cv2.drawMarker(img,tuple(map(round,p)),colors[k],cv2.MARKER_CROSS,12,1)
                 cv2.putText(img,str(j),(round(b.x),round(b.y)),cv2.FONT_HERSHEY_SIMPLEX,.5,(0,255,255),1)
             if self.slider.value()==self.start.value():
+                available=[b for b in blobs if not b.partial]
                 for i,p in enumerate(self.seeds):
-                    cv2.putText(img,f"ID {i+1}",tuple(map(round,p)),cv2.FONT_HERSHEY_SIMPLEX,.7,(0,0,255),2)
+                    b=min(available,key=lambda b:np.linalg.norm(b.point-p)) if available else None
+                    if b is not None and np.linalg.norm(b.point-p)<=max(b.radius,5):
+                        available.remove(b)
+                        center=b.point
+                        if self.show_ranges.isChecked():
+                            draw_tracking_ranges(img,[center],cfg)
+                        cv2.putText(img,f"ID {i+1}",tuple(map(round,center)),cv2.FONT_HERSHEY_SIMPLEX,.7,(0,0,255),2)
+                    else:
+                        cv2.putText(img,f"ID {i+1} ?",tuple(map(round,p)),cv2.FONT_HERSHEY_SIMPLEX,.7,(0,0,255),2)
             self.view.zoom=self.mask.zoom=self.zoom.value()/100
             self.view.show_image(img)
             self.mask.show_image(mask)
@@ -375,7 +404,7 @@ class Window(QMainWindow):
         if annotated and Path(annotated).resolve()==Path(self.video).resolve():
             self.status.setText("出力動画が入力動画と同じです")
             return
-        self.worker=Worker(self.video,out,cfg,self.start.value(),self.end.value(),self.seeds or None,annotated,self.overrides,self.live.isChecked())
+        self.worker=Worker(self.video,out,cfg,self.start.value(),self.end.value(),self.seeds or None,annotated,self.overrides,self.live.isChecked(),self.show_ranges.isChecked())
         self.worker.progress.connect(lambda f,n:self.progress.setValue(min(100,round(100*(f-self.start.value())/max(1,self.end.value()-self.start.value()+1)))))
         self.worker.done.connect(lambda n:self.status.setText(f"完了: {n} frames"))
         self.worker.failed.connect(self.status.setText)
