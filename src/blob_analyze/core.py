@@ -320,13 +320,14 @@ def analyze(video, output, cfg=None, start=0, end=None, seeds=None, annotated=No
                     writer=cv2.VideoWriter(str(annotated),cv2.VideoWriter_fourcc(*"MJPG"),fps,(w,h))
                     if not writer.isOpened():
                         raise OSError("Cannot create annotated AVI")
+                canvas=image.copy()
                 for mid,(x,y,r,status) in result.items():
                     if np.isfinite([x,y,r]).all():
                         p=(round(x),round(y))
-                        cv2.circle(image,p,round(r),(0,255,0),1)
-                        cv2.drawMarker(image,p,(0,0,255),cv2.MARKER_CROSS,12,1)
-                        cv2.putText(image,f"{mid}: {status}",p,cv2.FONT_HERSHEY_SIMPLEX,.4,(0,255,0),1)
-                writer.write(image)
+                        cv2.circle(canvas,p,round(r),(0,255,0),1)
+                        cv2.drawMarker(canvas,p,(0,0,255),cv2.MARKER_CROSS,12,1)
+                        cv2.putText(canvas,f"{mid}: {status}",p,cv2.FONT_HERSHEY_SIMPLEX,.4,(0,255,0),1)
+                writer.write(canvas)
             if progress:
                 progress(frame+1,total)
         if not rows:
