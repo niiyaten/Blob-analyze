@@ -135,6 +135,7 @@ class Tracker:
         self.cfg=cfg
         self.tracks=[]
         self.initialized=False
+        self.last_blobs={}
 
     def start(self, blobs, seeds=None):
         candidates=[b for b in blobs if not b.partial]
@@ -156,6 +157,7 @@ class Tracker:
             if self.cfg.kalman:
                 t.reset_filter()
         self.initialized=True
+        self.last_blobs={t.id:b for t,b in zip(self.tracks,candidates)}
         return {t.id:measurement(b,self.cfg,"tracked") for t,b in zip(self.tracks,candidates)}
 
     def step(self,blobs, overrides=None):
@@ -219,6 +221,7 @@ class Tracker:
                 if cost[a,c]<1e6:
                     assigned[ts[a].id]=js[c]
                     available.discard(js[c])
+        self.last_blobs={mid:blobs[j] for mid,j in assigned.items()}
         for t in self.tracks:
             if t.id not in assigned:
                 t.lost=True
@@ -249,7 +252,32 @@ def write_csv(path, rows, ids):
         for frame,values in rows:
             out.writerow([frame]+["" if isinstance(v,float) and math.isnan(v) else v for i in ids for v in values[i]])
 
-def analyze(video, output, cfg=None, start=0, end=None, seeds=None, annotated=None, progress=None, cancelled=None, overrides=None):
+def render_tracking(image, results, assigned_blobs):
+    """Show real assignments only; never draw a predicted or lost position."""
+    canvas=image.copy()
+    colors={"tracked":(0,220,0),"reacquired":(255,220,0),
+            "partial":(0,165,255),"fit_failed":(0,165,255)}
+    h,w=canvas.shape[:2]
+    scale=max(.45,min(1.2,w/1000))
+    for mid,(x,y,r,status) in results.items():
+        b=assigned_blobs.get(mid)
+        if b is None:
+            continue
+        color=colors.get(status,(0,165,255))
+        # Partial detections are visible for diagnosis, but are not measured values.
+        px,py=(x,y) if np.isfinite([x,y]).all() else (b.x,b.y)
+        p=(round(px),round(py))
+        cv2.circle(canvas,p,max(1,round(b.radius)),color,2)
+        cv2.drawMarker(canvas,p,color,cv2.MARKER_CROSS,14,2)
+        label=f"ID {mid}: {status}"
+        (tw,th),base=cv2.getTextSize(label,cv2.FONT_HERSHEY_SIMPLEX,scale,1)
+        tx=max(0,min(w-tw-1,p[0]+8))
+        ty=max(th+1,min(h-base-1,p[1]-8))
+        cv2.putText(canvas,label,(tx,ty),cv2.FONT_HERSHEY_SIMPLEX,scale,(0,0,0),3,cv2.LINE_AA)
+        cv2.putText(canvas,label,(tx,ty),cv2.FONT_HERSHEY_SIMPLEX,scale,color,1,cv2.LINE_AA)
+    return canvas
+
+def analyze(video, output, cfg=None, start=0, end=None, seeds=None, annotated=None, progress=None, cancelled=None, overrides=None, preview=None):
     cfg=cfg or Settings()
     paths=[Path(video).resolve(),Path(output).resolve()]
     if annotated:
@@ -279,9 +307,11 @@ def analyze(video, output, cfg=None, start=0, end=None, seeds=None, annotated=No
                 continue
             if end is not None and frame>end:
                 break
-            blobs,_=detect(image,cfg)
+            blobs,mask=detect(image,cfg)
             result=tracker.start(blobs,seeds) if not tracker.initialized else tracker.step(blobs,(overrides or {}).get(frame))
             rows.append((frame,result))
+            if preview is not None:
+                preview(frame,image,mask,result,tracker.last_blobs)
             if annotated:
                 if writer is None:
                     if fps<=0:
