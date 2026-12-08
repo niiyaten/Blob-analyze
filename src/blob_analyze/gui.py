@@ -1,5 +1,7 @@
 """Qt Widgets desktop interface. Analysis executes outside the GUI thread."""
 import json
+import time
+from threading import Lock
 from dataclasses import asdict
 from pathlib import Path
 import cv2
@@ -9,7 +11,7 @@ from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton,
     QVBoxLayout, QHBoxLayout, QFormLayout, QFileDialog, QSpinBox, QDoubleSpinBox,
     QCheckBox, QComboBox, QSlider, QProgressBar, QMessageBox, QScrollArea, QLineEdit)
-from .core import Settings, METHODS, detect, analyze
+from .core import Settings, METHODS, detect, analyze, render_tracking
 
 class ImageView(QLabel):
     clicked=Signal(float,float)
@@ -36,16 +38,60 @@ class Worker(QThread):
     progress=Signal(int,int)
     done=Signal(int)
     failed=Signal(str)
-    def __init__(self,video,output,cfg,start,end,seeds,annotated,overrides):
+    def __init__(self,video,output,cfg,start,end,seeds,annotated,overrides,live=True):
         super().__init__()
         self.args=(video,output,cfg,start,end,seeds,annotated)
         self.overrides=overrides
+        self.live=live
+        self._lock=Lock()
+        self._pending=None
+        self._last=None
+        self._published=-1
+        self._next=0.
+        self._next_progress=0.
+        self._progress=None
+
+    def _publish(self,frame,image,mask,results,assigned):
+        # Copy only displayed frames. A one-slot mailbox prevents queued images
+        # from accumulating if the GUI is slower than analysis.
+        rendered=render_tracking(image,results,assigned)
+        states={mid:values[3] for mid,values in results.items()}
+        with self._lock:
+            self._pending=(frame,rendered,mask.copy(),states)
+        self._published=frame
+
+    def _capture(self,frame,image,mask,results,assigned):
+        self._last=(frame,image,mask,results,assigned)
+        now=time.monotonic()
+        if now>=self._next:
+            self._publish(*self._last)
+            self._next=now+.1
+
+    def take_preview(self):
+        with self._lock:
+            item=self._pending
+            self._pending=None
+            return item
+
+    def _report(self,f,n):
+        self._progress=(f,n)
+        now=time.monotonic()
+        if now>=self._next_progress:
+            self.progress.emit(f,n)
+            self._next_progress=now+.1
+
     def run(self):
         try:
-            rows=analyze(*self.args,progress=self.progress.emit,cancelled=self.isInterruptionRequested,overrides=self.overrides)
+            rows=analyze(*self.args,progress=self._report,cancelled=self.isInterruptionRequested,overrides=self.overrides,preview=self._capture if self.live else None)
             self.done.emit(len(rows))
         except Exception as exc:
             self.failed.emit(str(exc))
+        finally:
+            if self._last is not None and self._last[0]!=self._published:
+                self._publish(*self._last)
+            self._last=None
+            if self._progress is not None:
+                self.progress.emit(*self._progress)
 
 class Window(QMainWindow):
     def __init__(self):
@@ -58,6 +104,11 @@ class Window(QMainWindow):
         self.worker=None
         self.seeds=[]
         self.overrides={}
+        self.busy=False
+        self.analysis_controls=[]
+        self.live_timer=QTimer(self)
+        self.live_timer.setInterval(100)
+        self.live_timer.timeout.connect(self.refresh_analysis_preview)
         self.timer=QTimer(self)
         self.timer.timeout.connect(self.advance)
         root=QWidget()
@@ -71,8 +122,12 @@ class Window(QMainWindow):
             b=QPushButton(title)
             b.clicked.connect(fn)
             bar.addWidget(b)
+            self.analysis_controls.append(b)
         self.info=QLabel("Frame --")
         left.addWidget(self.info)
+        self.tracking_info=QLabel("")
+        self.tracking_info.setWordWrap(True)
+        left.addWidget(self.tracking_info)
         views=QHBoxLayout()
         left.addLayout(views,1)
         self.view=ImageView()
@@ -150,12 +205,46 @@ class Window(QMainWindow):
             b=QPushButton(title)
             b.clicked.connect(fn)
             right.addWidget(b)
+            if title!="中断":
+                self.analysis_controls.append(b)
+        self.live=QCheckBox("解析中の追跡動画を表示（約10回/秒）")
+        self.live.setChecked(True)
+        right.addWidget(self.live)
         self.annotated=QCheckBox("解析済みAVIも出力")
         right.addWidget(self.annotated)
         self.status=QLabel("")
         self.status.setWordWrap(True)
         right.addWidget(self.status)
         right.addStretch()
+        self.analysis_controls.extend([self.slider,self.method,self.compare,self.roi,self.start,self.end,self.annotated,self.live,*self.widgets.values()])
+
+    def set_analysis_busy(self,busy):
+        self.busy=busy
+        for widget in self.analysis_controls:
+            widget.setEnabled(not busy)
+
+    def refresh_analysis_preview(self):
+        if self.worker is None:
+            return
+        item=self.worker.take_preview()
+        if item is None:
+            return
+        frame,image,mask,states=item
+        self.info.setText(f"解析フレーム {frame} / {self.n-1}  |  {self.fps:.2f} fps")
+        self.slider.blockSignals(True)
+        self.slider.setValue(frame)
+        self.slider.blockSignals(False)
+        self.view.zoom=self.mask.zoom=self.zoom.value()/100
+        self.view.show_image(image)
+        self.mask.show_image(mask)
+        labels={"tracked":"追跡中","partial":"見切れ","lost":"未検出","reacquired":"再検出","ambiguous":"判定保留","fit_failed":"中心算出不可"}
+        self.tracking_info.setText("  |  ".join(f"ID {mid}: {labels.get(state,state)}" for mid,state in states.items()))
+
+    def finish_analysis(self):
+        self.live_timer.stop()
+        self.refresh_analysis_preview()
+        self.frame=None
+        self.set_analysis_busy(False)
 
     def settings(self):
         opts={k:(w.isChecked() if isinstance(w,QCheckBox) else w.value()) for k,w in self.widgets.items()}
@@ -200,6 +289,7 @@ class Window(QMainWindow):
         self.video=path
         self.seeds=[]
         self.overrides={}
+        self.tracking_info.clear()
         self.fps=cap.get(cv2.CAP_PROP_FPS) or 30
         self.n=max(1,int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
         self.slider.setRange(0,self.n-1)
@@ -214,7 +304,8 @@ class Window(QMainWindow):
             v.zoom=value/100
             v.render_image()
     def seek(self,index):
-        if self.cap is None:return
+        if self.cap is None or self.busy:return
+        self.tracking_info.clear()
         self.cap.set(cv2.CAP_PROP_POS_FRAMES,index)
         ok,self.frame=self.cap.read()
         if ok:
@@ -235,7 +326,7 @@ class Window(QMainWindow):
         self.seeds=[]
         self.preview()
     def select_seed(self,x,y):
-        if self.frame is None:return
+        if self.frame is None or self.busy:return
         if self.slider.value()!=self.start.value():
             self.status.setText("開始フレームで登録してください")
             return
@@ -250,7 +341,7 @@ class Window(QMainWindow):
             self.preview()
         except Exception as e:self.status.setText(str(e))
     def preview(self,*args):
-        if self.frame is None:return
+        if self.frame is None or self.busy:return
         try:
             cfg=self.settings()
             self.description.setText(METHODS[cfg.method])
@@ -284,11 +375,16 @@ class Window(QMainWindow):
         if annotated and Path(annotated).resolve()==Path(self.video).resolve():
             self.status.setText("出力動画が入力動画と同じです")
             return
-        self.worker=Worker(self.video,out,cfg,self.start.value(),self.end.value(),self.seeds or None,annotated,self.overrides)
+        self.worker=Worker(self.video,out,cfg,self.start.value(),self.end.value(),self.seeds or None,annotated,self.overrides,self.live.isChecked())
         self.worker.progress.connect(lambda f,n:self.progress.setValue(min(100,round(100*(f-self.start.value())/max(1,self.end.value()-self.start.value()+1)))))
         self.worker.done.connect(lambda n:self.status.setText(f"完了: {n} frames"))
         self.worker.failed.connect(self.status.setText)
+        self.worker.finished.connect(self.finish_analysis)
         self.progress.setValue(0)
+        self.tracking_info.clear()
+        self.status.setText("解析中...")
+        self.set_analysis_busy(True)
+        self.live_timer.start()
         self.worker.start()
     def open_plot(self):
         from .plot import show_plot
@@ -300,6 +396,7 @@ class Window(QMainWindow):
         if self.worker:self.worker.requestInterruption()
     def closeEvent(self,event):
         self.timer.stop()
+        self.live_timer.stop()
         if self.worker and self.worker.isRunning():
             self.worker.requestInterruption()
             self.worker.wait()
